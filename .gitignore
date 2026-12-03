@@ -1,0 +1,33 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Pytest
+.pytest_cache/
+
+# Coverage
+.coverage
+htmlcov/
+
+# IDEs
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+
+.ruff_cache/
+
+# Runtime logs and metrics (regenerated on every run)
+logs/
+
+# MATLAB Simulink build artifacts
+slprj/
+
+# Provisioning output — contains generated keys/certs incl. the root CA
+# PRIVATE key. Never commit these; they are per-chip, regenerated locally.
+provisioning/out/

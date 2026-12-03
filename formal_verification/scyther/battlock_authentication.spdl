@@ -1,0 +1,142 @@
+/*
+ * BattLock battery authentication, protocol v1 -- Scyther (SPDL) model
+ *
+ * SCOPE: the authentication handshake ONLY, from AUTH_REQUEST up to the
+ * vehicle's AUTH_RESULT.  The session-id frame (0x105), battery status
+ * frames (0x200-0x202) and everything after authentication are deliberately
+ * NOT modelled.
+ *
+ * Traced from the implementation:
+ *   hardware/vehicle/vehicle.ino       verifier (ESP32 + MCP2515 + ATECC608)
+ *   hardware/battery/battery.ino       prover   (ESP32 + MCP2515 + ATECC608)
+ *   hardware/{battery,vehicle}/battlock_protocol.h
+ *                                      BattLockCert, CAN IDs, and
+ *                                      battlock_auth_transcript()
+ *   provisioning/provision.py          offline Manufacturer Root CA
+ *   can/certificate_wire_canonical.py  86-byte signed certificate body
+ *
+ * Alice-Bob view (CAN arbitration id in brackets):
+ *
+ *   1 [0x100] V -> B : AuthReq                                   (empty frame)
+ *   2 [0x100] B -> V : B                                         ("BAT001\0")
+ *   3 [0x104] B -> V : B, Mfr, Iss, Exp, pk(B),
+ *                      { h(B, Mfr, Iss, Exp, pk(B)) }skCA(RootCA)   (150 bytes)
+ *   4 [0x101] V -> B : V, Nv              (vehicle_id 9 B || nonce 32 B)
+ *   5 [0x102] B -> V : { h(AuthTag, V, B, Nv) }sk(B)
+ *                      i.e. ECDSA over SHA-256("BATTLOCK-AUTH-V1" ||
+ *                      vehicle_id || battery_id || nonce)
+ *   6 [0x103] V -> B : AuthOK                                    (byte 0x01)
+ *
+ * Change from v0: message 4 now carries the vehicle id, and message 5 signs
+ * a transcript of (domain tag, vehicle id, battery id, nonce) instead of
+ * h(Nv) alone.  v0 let a response made for one vehicle verify on another.
+ *
+ * Identities:
+ *   Vehicle  -- the vehicle's ATECC608 9-byte factory serial number
+ *               (unique, read-only; read at boot in vehicle.ino).
+ *   Battery  -- battery_id "BAT001", bound to its key by the CA certificate.
+ *
+ * Manufacturer CA: OFFLINE.  It signs the battery certificate once, at
+ * provisioning time, and never takes part in a run.  It is therefore not a
+ * role: its private key is the secret function skCA (never known to the
+ * intruder), its public key pkCA(RootCA) is the only trust anchor built into
+ * the vehicle (root_ca_public_key[]), and its signature appears as the
+ * constant certificate the battery stores (battery_cert_bytes[]).
+ *
+ * The vehicle does NOT know the battery's public key in advance: it reads it
+ * from the certificate into pk(K) and trusts it only because the CA
+ * signature binds it to the expected battery identity.
+ *
+ * Unilateral: the vehicle has no key pair or certificate, so the battery
+ * binds the vehicle id into its signature but cannot verify it.  The battery
+ * does not authenticate the vehicle, and no session key is derived; neither
+ * is modelled because neither exists in the implementation.
+ */
+
+hashfunction h;                 /* SHA-256 (mbedTLS)                         */
+
+usertype String;
+const AuthReq: String;          /* 0x100 empty AUTH_REQUEST                  */
+const AuthOK:  String;          /* 0x103 result byte = 1                     */
+const AuthTag: String;          /* "BATTLOCK-AUTH-V1" domain-separation tag  */
+const TESLA:   String;          /* manufacturer_id written by provision.py   */
+const IssueDate, ExpiryDate: String;
+
+/* Manufacturer Root CA key pair.  'secret' => the intruder never learns any
+ * skCA(...) term; the public half is public.                                */
+const RootCA: String;
+const pkCA: Function;
+secret skCA: Function;
+inversekeys(pkCA, skCA);
+
+protocol BattLockAuthentication(Vehicle, Battery)
+{
+	role Vehicle
+	{
+		fresh Nv: Nonce;              /* ECCX08.random(current_nonce, 32)    */
+		var K: Ticket;                /* key identifier read from the certificate:
+		                               * any term (Ticket = untyped), so the
+		                               * intruder may put its own key pk(Eve) here */
+		var Mfr, Iss, Exp: String;    /* NOT checked by vehicle.ino          */
+
+		/* DISCONNECTED: request identity */
+		send_1(Vehicle, Battery, AuthReq);
+
+		/* battery id must equal expected_battery_id ("BAT001") */
+		recv_2(Battery, Vehicle, Battery);
+
+		/* HELLO_RECEIVED -> verify_certificate(): battery_id == expected
+		 * id, then ATECC608 ECDSA verify of SHA-256(86-byte body) under
+		 * pkCA.  The public key is taken FROM the certificate (pk(K)).   */
+		recv_3(Battery, Vehicle, Battery, Mfr, Iss, Exp, pk(K),
+		       { h(Battery, Mfr, Iss, Exp, pk(K)) }skCA(RootCA) );
+
+		/* CERT_VERIFIED -> challenge = vehicle_id || fresh nonce        */
+		send_4(Vehicle, Battery, Vehicle, Nv);
+
+		/* CHALLENGE_SENT -> verify_auth_response(): rebuild the
+		 * transcript from OWN vehicle id, the certified battery id and
+		 * the issued nonce; ATECC608 ECDSA verify under pk(K).          */
+		recv_5(Battery, Vehicle, { h(AuthTag, Vehicle, Battery, Nv) }sk(K) );
+
+		/* AUTHENTICATED (results: results.md) */
+		claim_V1(Vehicle, Alive);
+		claim_V2(Vehicle, Weakagree);
+		claim_V3(Vehicle, Commit, Battery, Vehicle, Battery, Nv);
+		claim_V4(Vehicle, Niagree);
+		claim_V5(Vehicle, Nisynch);
+		claim_V6(Vehicle, Secret, sk(Battery));
+		claim_V7(Vehicle, Secret, skCA(RootCA));
+
+		send_6(Vehicle, Battery, AuthOK);
+	}
+
+	role Battery
+	{
+		var Nv: Nonce;
+
+		/* any state: answer the request (debounced) */
+		recv_1(Vehicle, Battery, AuthReq);
+
+		send_2(Battery, Vehicle, Battery);
+
+		/* constant certificate issued offline by the CA (not signed here) */
+		send_3(Battery, Vehicle, Battery, TESLA, IssueDate, ExpiryDate, pk(Battery),
+		       { h(Battery, TESLA, IssueDate, ExpiryDate, pk(Battery)) }skCA(RootCA) );
+
+		/* HELLO_RECEIVED -> challenge.  The vehicle id is taken from the
+		 * challenge and cannot be verified by the battery.               */
+		recv_4(Vehicle, Battery, Vehicle, Nv);
+		claim_B1(Battery, Running, Vehicle, Vehicle, Battery, Nv);
+
+		/* sign_auth_response(): ECCX08.ecSign(slot 0,
+		 *   SHA-256(AuthTag || vehicle_id || BATTERY_ID || nonce))        */
+		send_5(Battery, Vehicle, { h(AuthTag, Vehicle, Battery, Nv) }sk(Battery) );
+
+		/* AUTH_RESULT: accepted in order only; not authenticated         */
+		recv_6(Vehicle, Battery, AuthOK);
+
+		claim_B2(Battery, Secret, sk(Battery));
+		claim_B3(Battery, Secret, skCA(RootCA));
+	}
+}

@@ -1,0 +1,176 @@
+(* ============================================================================
+   BattLock battery authentication  --  ProVerif model (FIRMWARE level)
+
+   Models the authentication protocol implemented in
+     hardware/vehicle/vehicle.ino   (verifier)
+     hardware/battery/battery.ino   (prover)
+     hardware/*/battlock_protocol.h (certificate layout, CAN IDs)
+     provisioning/provision.py, can/certificate_wire_canonical.py (Root CA)
+   This model differs from battlock.pv ONLY in the vehicle: it reproduces how
+   vehicle.ino actually dispatches CAN frames in loop():
+
+     * the CERTIFICATE (0x104) handler runs in ANY state and copies the
+       received 150 bytes into the global cert_raw[] BEFORE verifying it;
+       a rejected certificate stays in cert_raw[];
+     * the SIGNATURE (0x102) handler runs in ANY state (no check that
+       state == STATE_CHALLENGE_SENT), and verifies against
+       cert_raw->public_key and the global current_nonce[];
+     * current_nonce[] is never cleared or invalidated after use and is
+       zero-initialised at boot (static storage).
+
+   The two globals are modelled with ProVerif tables (CertRaw, CurNonce).
+   `get` may return ANY value ever stored, not only the latest one, so the
+   tables over-approximate the firmware's single-slot buffers; every attack
+   reported here was checked by hand to be realisable with "latest value"
+   semantics (see ../results/attack_analysis.md).
+
+   Run:  proverif battlock_firmware.pv
+   ============================================================================ *)
+
+(* ---------------------------------------------------------------------------
+   Network: the CAN bus is a single public channel controlled by a
+   Dolev-Yao attacker (read / drop / replay / inject / reorder any frame).
+   --------------------------------------------------------------------------- *)
+free c: channel.
+
+(* ---------------------------------------------------------------------------
+   Cryptographic primitives (symbolic, perfect cryptography)
+   --------------------------------------------------------------------------- *)
+type skey.
+type pkey.
+
+(* P-256 public key derived from a private key *)
+fun pk(skey): pkey.
+
+(* SHA-256 (mbedtls_sha256 on the ESP32, hashlib in Python): one-way, collision free *)
+fun H(bitstring): bitstring.
+
+(* ECDSA P-256 signature over a 32-byte digest.
+   The ATECC608 Sign/Verify commands operate on the digest, so every
+   signature in BattLock is sign(H(m), sk).                                     *)
+fun sign(bitstring, skey): bitstring.
+
+(* ECDSA does not hide the signed digest: let the attacker read it. *)
+reduc forall m: bitstring, k: skey; getmess(sign(m, k)) = m.
+
+(* ECDSA verification (ATECC608 Verify(external) on the vehicle). *)
+fun verify(bitstring, bitstring, pkey): bool
+reduc forall m: bitstring, k: skey; verify(sign(m, k), m, pk(k)) = true
+otherwise forall s: bitstring, m: bitstring, p: pkey; verify(s, m, p) = false.
+
+(* Signed certificate body (canonical 86-byte layout, BattLockCert):
+     battery_id(7) | manufacturer_id(8) | issue(3) | expiry(3) | public_key(65)
+   The 64-byte CA signature follows the body on the wire (150 bytes total).   *)
+fun tbs(bitstring, bitstring, bitstring, bitstring, pkey): bitstring [data].
+
+(* ---------------------------------------------------------------------------
+   Public constants
+   --------------------------------------------------------------------------- *)
+const BAT001: bitstring.        (* honest battery id, also vehicle's expected_battery_id *)
+const BATX: bitstring.          (* id of a different, compromised but CA-certified battery *)
+const TESLA: bitstring.         (* manufacturer_id written by provision.py *)
+const ISSUE: bitstring.         (* issue date (3 bytes) *)
+const EXPIRY: bitstring.        (* expiry date (3 bytes) -- not checked by vehicle.ino *)
+const AUTH_REQ: bitstring.      (* CAN 0x100, empty frame *)
+const RESULT_OK: bitstring.     (* CAN 0x103, byte 0x01 *)
+const SID_CONST: bitstring.     (* CAN 0x105, hard-coded AA BB CC DD 01 02 03 04 *)
+const CNT: bitstring.
+const ZERO_NONCE: bitstring.    (* current_nonce[] at boot: 32 zero bytes *)           (* telemetry counter: plaintext, attacker-predictable *)
+
+(* ---------------------------------------------------------------------------
+   Events
+   --------------------------------------------------------------------------- *)
+event CAIssued(bitstring, pkey).
+event BatterySigned(bitstring, pkey, bitstring).
+event VehicleCertAccepted(bitstring, pkey).
+event VehicleSentNonce(bitstring).
+event VehicleAuthenticated(bitstring, pkey, bitstring).
+
+(* Firmware globals *)
+table CertRaw(bitstring, pkey).      (* cert_raw[]: battery_id, public_key *)
+table CurNonce(bitstring).           (* current_nonce[] *)
+
+(* ---------------------------------------------------------------------------
+   Queries (same meaning as in battlock.pv)
+   --------------------------------------------------------------------------- *)
+free skB_marker: bitstring [private].
+query attacker(skB_marker).
+
+(* Q2 certificate authenticity (of the certificate CHECK itself) *)
+query id: bitstring, k: pkey;
+  event(VehicleCertAccepted(id, k)) ==> event(CAIssued(id, k)).
+
+(* Q3 battery authentication *)
+query id: bitstring, k: pkey, n: bitstring;
+  event(VehicleAuthenticated(id, k, n)) ==> event(BatterySigned(id, k, n)).
+
+(* Q4 replay resistance *)
+query id: bitstring, k: pkey, n: bitstring;
+  inj-event(VehicleAuthenticated(id, k, n)) ==> inj-event(BatterySigned(id, k, n)).
+
+(* Q5 nonce freshness *)
+query id: bitstring, k: pkey, n: bitstring;
+  event(VehicleAuthenticated(id, k, n)) ==> event(VehicleSentNonce(n)).
+
+(* Q6 the key that authenticated was certified by the CA for that battery id *)
+query id: bitstring, k: pkey, n: bitstring;
+  event(VehicleAuthenticated(id, k, n)) ==> event(CAIssued(id, k)).
+
+(* ---------------------------------------------------------------------------
+   Vehicle CAN handlers (vehicle.ino loop())
+   --------------------------------------------------------------------------- *)
+
+(* 0x104 handler -- no state check *)
+let CertHandler(pkCA: pkey) =
+    in(c, (cbody: bitstring, csig: bitstring));
+    let tbs(cid: bitstring, cmid: bitstring, ciss: bitstring, cexp: bitstring, cpk: pkey) = cbody in
+    (*FW:CERTRAW*) insert CertRaw(cid, cpk);       (* memcpy(cert_raw, ...) before verify *)
+    if cid = BAT001 then
+    if verify(csig, H(cbody), pkCA) = true then
+    event VehicleCertAccepted(cid, cpk);
+    new nv: bitstring;
+    insert CurNonce(nv);
+    event VehicleSentNonce(nv);
+    out(c, nv).
+
+(* 0x102 handler -- no state check, nonce never invalidated *)
+let SigHandler =
+    in(c, sig: bitstring);
+    get CertRaw(cid, cpk) in
+    get CurNonce(n) in
+    if verify(sig, H(n), cpk) = true then
+    (* firmware now reports "BAT001 secured" and resets the replay window *)
+    event VehicleAuthenticated(BAT001, cpk, n);
+    out(c, RESULT_OK);
+    out(c, SID_CONST).
+
+(* ---------------------------------------------------------------------------
+   Battery (battery.ino) -- identical to battlock.pv
+   --------------------------------------------------------------------------- *)
+let Battery(skB: skey, certB: bitstring) =
+    in(c, req: bitstring);
+    if req = AUTH_REQ then
+    out(c, BAT001);
+    out(c, certB);
+    ! ( in(c, n: bitstring);
+        event BatterySigned(BAT001, pk(skB), n);
+        out(c, sign(H(n), skB)) ).
+
+process
+    new skCA: skey;
+    new skB: skey;
+    new skX: skey;
+    let pkCA = pk(skCA) in
+    out(c, pkCA);
+    let bodyB = tbs(BAT001, TESLA, ISSUE, EXPIRY, pk(skB)) in
+    event CAIssued(BAT001, pk(skB));
+    let certB = (bodyB, sign(H(bodyB), skCA)) in
+    let bodyX = tbs(BATX, TESLA, ISSUE, EXPIRY, pk(skX)) in
+    event CAIssued(BATX, pk(skX));
+    out(c, (skX, (bodyX, sign(H(bodyX), skCA))));
+    insert CurNonce(ZERO_NONCE);                    (* static uint8_t current_nonce[32] *)
+    ( (! out(c, AUTH_REQ))
+    | (! CertHandler(pkCA))
+    | (! SigHandler)
+    | (! Battery(skB, certB))
+    | ( in(c, k: skey); if k = skB then out(c, skB_marker) ) )
